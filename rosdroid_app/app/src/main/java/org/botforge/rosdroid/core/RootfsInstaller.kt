@@ -42,7 +42,10 @@ class RootfsInstaller(private val context: Context) {
     fun isInstalled(): Boolean {
         val usrBash = File(rootfsDir, "usr/bin/bash")
         val binBash = File(rootfsDir, "bin/bash")
-        return (usrBash.exists() && usrBash.length() > 0) || (binBash.exists() && binBash.length() > 0)
+        val hasBash = (usrBash.exists() && usrBash.length() > 0) || (binBash.exists() && binBash.length() > 0)
+        val hasRos = File(rootfsDir, "opt/ros/jazzy/setup.bash").exists() || File(rootfsDir, "opt/ros/jazzy/bin/ros2").exists()
+        val hasDropbear = File(rootfsDir, "usr/sbin/dropbear").exists() || File(rootfsDir, "usr/bin/dropbear").exists()
+        return hasBash && hasRos && hasDropbear
     }
 
     fun getLocalArchive(): File? {
@@ -90,6 +93,17 @@ class RootfsInstaller(private val context: Context) {
                 }
                 emit(InstallState.Configuring("Configuring DNS, CycloneDDS, and Native Bridges..."))
                 setupRootfsConfigurations()
+                if (!isInstalled()) {
+                    emit(InstallState.Configuring("Installing ROS 2 Jazzy & Dropbear SSH (this may take a few minutes)..."))
+                    provisionRos2AndDropbear { line ->
+                        Log.i(TAG, "Provision: $line")
+                    }
+                    setupRootfsConfigurations()
+                }
+                if (!isInstalled()) {
+                    emit(InstallState.Error("Installation incomplete: ROS 2 Jazzy or Dropbear failed to install."))
+                    return@flow
+                }
                 emit(InstallState.Completed)
                 return@flow
             } catch (e: Exception) {
@@ -106,12 +120,29 @@ class RootfsInstaller(private val context: Context) {
         try {
             emit(InstallState.Downloading(0, 100, 0))
 
-            // Step 1: Download
-            val url = URL(downloadUrl)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.connectTimeout = 30000
-            connection.readTimeout = 30000
+            val fallbackUrl = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
+            var connection = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 30000
+                readTimeout = 30000
+            }
             connection.connect()
+
+            if (connection.responseCode >= 400 && downloadUrl != fallbackUrl) {
+                Log.w(TAG, "Primary rootfs URL returned HTTP ${connection.responseCode}, falling back to Ubuntu 24.04 Base")
+                connection.disconnect()
+                connection = (URL(fallbackUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 30000
+                    readTimeout = 30000
+                }
+                connection.connect()
+            }
+
+            if (connection.responseCode >= 400) {
+                emit(InstallState.Error("Download failed with HTTP ${connection.responseCode}"))
+                return@flow
+            }
 
             val contentLength = connection.contentLengthLong
 
@@ -154,12 +185,51 @@ class RootfsInstaller(private val context: Context) {
             // Clean up cache
             archiveCacheFile.delete()
 
+            // Step 4: Provision ROS 2 Jazzy & Dropbear if bare Ubuntu rootfs was used
+            if (!isInstalled()) {
+                emit(InstallState.Configuring("Installing ROS 2 Jazzy & Dropbear SSH (this may take several minutes)..."))
+                val exitCode = provisionRos2AndDropbear { line ->
+                    Log.i(TAG, "Provision: $line")
+                }
+                setupRootfsConfigurations()
+                if (!isInstalled()) {
+                    emit(InstallState.Error("ROS 2 Jazzy / Dropbear provisioning failed (exit code $exitCode). Check network and retry."))
+                    return@flow
+                }
+            }
+
             emit(InstallState.Completed)
         } catch (e: Exception) {
             Log.e(TAG, "Rootfs installation failed", e)
             emit(InstallState.Error(e.message ?: "Unknown installation error"))
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * Installs ROS 2 Jazzy, CycloneDDS, and Dropbear SSH inside PRoot when starting from a base Ubuntu 24.04 rootfs.
+     */
+    private fun provisionRos2AndDropbear(onLine: (String) -> Unit): Int {
+        val proot = PRootManager(context)
+        val script = """
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends locales curl gnupg2 lsb-release ca-certificates sudo nano net-tools iproute2 dropbear python3-pip
+            locale-gen en_US.UTF-8 || true
+            curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg
+            echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu noble main" > /etc/apt/sources.list.d/ros2.list
+            apt-get update
+            apt-get install -y --no-install-recommends ros-jazzy-ros-base ros-jazzy-rmw-cyclonedds-cpp
+            rm -rf /var/lib/apt/lists/*
+        """.trimIndent()
+        val pb = proot.buildProotProcess(command = script, sourceRos = false)
+        val process = pb.start()
+        val reader = java.io.BufferedReader(java.io.InputStreamReader(process.inputStream))
+        var line: String?
+        while (reader.readLine().also { line = it } != null) {
+            line?.let { onLine(it) }
+        }
+        return process.waitFor()
+    }
 
     /**
      * Installs from local stream (e.g. assets).
@@ -298,6 +368,11 @@ class RootfsInstaller(private val context: Context) {
             f.delete()
             try { Os.symlink("/bin/true", f.absolutePath) } catch (e: Exception) {}
         }
+
+        // Prevent dpkg postinst scripts from attempting to start systemd services in PRoot
+        val policyRcD = File(rootfsDir, "usr/sbin/policy-rc.d").apply { parentFile?.mkdirs() }
+        policyRcD.writeText("#!/bin/sh\nexit 101\n")
+        policyRcD.setExecutable(true, false)
 
         // Migrate /opt/ros/humble to /opt/ros/jazzy if present
         try {

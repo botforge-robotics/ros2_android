@@ -29,7 +29,7 @@ fun InstallerScreen(
     val scope = rememberCoroutineScope()
     var installState by remember { mutableStateOf<InstallState>(InstallState.Idle) }
     var isInstalled by remember { mutableStateOf(installer.isInstalled()) }
-    val defaultUrl = "https://raw.githubusercontent.com/AndronixApp/AndronixOrigin/master/Rootfs/Ubuntu22/jammy-arm64.tar.gz"
+    val defaultUrl = "https://github.com/botforge-robotics/ros2_android/releases/latest/download/rosdroid-ubuntu24-jazzy-arm64.tar.gz"
 
     val scrollState = rememberScrollState()
 
@@ -81,7 +81,7 @@ fun InstallerScreen(
                     text = if (isInstalled) {
                         "Your Ubuntu Linux and ROS 2 Jazzy environment is initialized. You can launch your robot companion now."
                     } else {
-                        "Convert this Android phone into a high-performance ROS 2 Robotics Companion Computer with onboard multi-camera vision, 200 Hz IMU fusion, micro-ROS, and remote web desktop."
+                        "Convert this Android phone into a high-performance headless ROS 2 Jazzy Robotics Companion Computer with onboard multi-camera vision, 200 Hz IMU fusion, micro-ROS, and SSH access."
                     },
                     fontSize = 14.sp,
                     color = Color(0xFF94A3B8),
@@ -178,7 +178,7 @@ fun InstallerScreen(
                                 }
                             }
                         },
-                        enabled = installState !is InstallState.Downloading && installState !is InstallState.Extracting,
+                        enabled = installState !is InstallState.Downloading && installState !is InstallState.Extracting && installState !is InstallState.Configuring,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
@@ -188,7 +188,7 @@ fun InstallerScreen(
                         Icon(Icons.Default.Download, contentDescription = null, tint = Color.Black)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (installState is InstallState.Downloading || installState is InstallState.Extracting)
+                            text = if (installState is InstallState.Downloading || installState is InstallState.Extracting || installState is InstallState.Configuring)
                                 "Installing Everything..."
                             else "Install Everything & Setup",
                             color = Color.Black,

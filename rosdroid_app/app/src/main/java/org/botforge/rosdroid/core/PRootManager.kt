@@ -44,6 +44,32 @@ class PRootManager(private val context: Context) {
     }
 
     /**
+     * Generates fake /proc stub files so apt/dpkg and Linux tools work cleanly
+     * under Android SELinux restrictions inside PRoot.
+     */
+    private fun ensureFakeProcStubs(filesBase: String): File {
+        val dir = File(filesBase, "proc_stubs").apply { mkdirs() }
+        val stubs = mapOf(
+            "stat" to "cpu  1000 0 1000 10000 0 0 0 0 0 0\ncpu0 1000 0 1000 10000 0 0 0 0 0 0\nintr 100000\nctxt 50000\nbtime 1700000000\nprocesses 1000\nprocs_running 1\nprocs_blocked 0\n",
+            "version" to "Linux version 5.15.0-rosdroid-arm64 (gcc version 13.2.0) #1 SMP PREEMPT\n",
+            "vmstat" to "nr_free_pages 500000\nnr_zone_inactive_anon 10000\nnr_zone_active_anon 50000\nnr_zone_inactive_file 50000\nnr_zone_active_file 50000\npswpin 0\npswpout 0\npgpgin 10000\npgpgout 10000\n",
+            "uptime" to "1000.00 800.00\n",
+            "loadavg" to "0.50 0.45 0.40 1/200 1000\n",
+            "cgroups" to "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpuset\t0\t1\t1\ncpu\t0\t1\t1\nmemory\t0\t1\t1\n"
+        )
+        for ((name, content) in stubs) {
+            val f = File(dir, name)
+            if (!f.exists() || f.length() == 0L) {
+                try {
+                    f.writeText(content)
+                    f.setReadable(true, false)
+                } catch (ignored: Exception) {}
+            }
+        }
+        return dir
+    }
+
+    /**
      * Builds a ProcessBuilder configured with PRoot virtualization and ROS 2 Jazzy environment.
      */
     fun buildProotProcess(command: String = "", domainId: Int = 156, sourceRos: Boolean = true, rawArgs: List<String>? = null): ProcessBuilder {
@@ -62,6 +88,9 @@ class PRootManager(private val context: Context) {
             }
         }
 
+        val procStubsDir = ensureFakeProcStubs(filesBase)
+        val devShmDir = File(filesBase, "dev_shm").apply { mkdirs() }
+
         val cmd = mutableListOf<String>().apply {
             add(prootBinary.absolutePath)
             add("--link2symlink")
@@ -69,13 +98,27 @@ class PRootManager(private val context: Context) {
             add("-r")
             add(rootfsDir.absolutePath)
 
-            // Mount standard virtual filesystems
+            // Mount standard virtual filesystems + SELinux-safe /proc stubs for dpkg/apt
             add("-b")
             add("/dev")
             add("-b")
             add("/proc")
             add("-b")
             add("/sys")
+            add("-b")
+            add("${devShmDir.absolutePath}:/dev/shm")
+            add("-b")
+            add("${File(procStubsDir, "stat").absolutePath}:/proc/stat")
+            add("-b")
+            add("${File(procStubsDir, "version").absolutePath}:/proc/version")
+            add("-b")
+            add("${File(procStubsDir, "vmstat").absolutePath}:/proc/vmstat")
+            add("-b")
+            add("${File(procStubsDir, "uptime").absolutePath}:/proc/uptime")
+            add("-b")
+            add("${File(procStubsDir, "loadavg").absolutePath}:/proc/loadavg")
+            add("-b")
+            add("${File(procStubsDir, "cgroups").absolutePath}:/proc/cgroups")
 
             // Working directory
             add("-w")
